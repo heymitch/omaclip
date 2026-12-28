@@ -1,3 +1,5 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import Quickshell
 import Quickshell.Io
@@ -14,14 +16,15 @@ Panel {
 
   readonly property string home: Quickshell.env("HOME")
   readonly property string omaclip: String(Qt.resolvedUrl("bin/omaclip")).replace("file://", "")
-  readonly property string statusPath: home + "/.local/state/omaclip/status.json"
-  readonly property string clipsPath: home + "/.local/state/omaclip/clips.jsonl"
-  readonly property string configPath: home + "/.config/omaclip/config.json"
+  readonly property string stateDir: (Quickshell.env("XDG_STATE_HOME") || home + "/.local/state") + "/omaclip"
+  readonly property string statusPath: stateDir + "/status.json"
+  readonly property string clipsPath: stateDir + "/clips.jsonl"
+  readonly property string configPath: (Quickshell.env("XDG_CONFIG_HOME") || home + "/.config") + "/omaclip/config.json"
 
   property string status: "idle"
   property real since: 0
   property real now: Date.now() / 1000
-  property var config: ({})
+  readonly property var config: configStore.config
   property var recent: []
   property string testResult: ""
   property bool testing: false
@@ -43,14 +46,8 @@ Panel {
 
   function run(args) { Quickshell.execDetached([root.omaclip].concat(args)) }
 
-  function setConfig(key, value) {
-    var next = Object.assign({}, root.config)
-    next[key] = value
-    root.config = next
-    run(["config", "set", key, String(value)])
-  }
-
-  function refreshConfig() { configProc.running = true }
+  function setConfig(key, value) { configStore.save(key, value) }
+  function refreshConfig() { configStore.refresh() }
   function refreshRecent() { recentProc.running = true }
 
   onOpenedChanged: if (opened) { refreshConfig(); refreshRecent(); opacityProc.running = true; testResult = "" }
@@ -64,7 +61,7 @@ Panel {
     onFileChanged: reload()
     onLoaded: {
       try {
-        var s = JSON.parse(text())
+        const s = JSON.parse(text())
         root.status = String(s.status || "idle")
         root.since = Number(s.since || 0)
       } catch (e) { root.status = "idle" }
@@ -85,13 +82,19 @@ Panel {
     onFileChanged: { reload(); root.refreshConfig() }
   }
 
+  ConfigStore { id: configStore; omaclip: root.omaclip }
+
   Process {
-    id: configProc
-    command: [root.omaclip, "config", "get"]
-    running: true
-    stdout: StdioCollector {
-      onStreamFinished: { try { root.config = JSON.parse(text) } catch (e) {} }
+    id: clipProc
+    property string payload: ""
+    stdinEnabled: true
+    function send(action, value) {
+      if (running) return
+      payload = value
+      command = [root.omaclip, action, "--stdin"]
+      running = true
     }
+    onStarted: { write(payload + "\n"); payload = "" }
   }
 
   Process {
@@ -126,9 +129,9 @@ Panel {
   // A recording can also be stopped from Omarchy's own indicator; follow the real process.
   Process {
     id: liveProc
-    command: ["pgrep", "--quiet", "-f", "^gpu-screen-recorder"]
+    command: [root.omaclip, "recording"]
     onExited: function(code) {
-      if (code !== 0 && root.status === "recording") root.status = "idle"
+      if (code === 1 && root.status === "recording") root.status = "idle"
     }
   }
 
@@ -139,8 +142,14 @@ Panel {
     triggeredOnStart: true
     onTriggered: {
       root.now = Date.now() / 1000
-      if (root.isRecording && !liveProc.running) liveProc.running = true
     }
+  }
+
+  Timer {
+    interval: 2000
+    running: root.isRecording
+    repeat: true
+    onTriggered: if (!liveProc.running) liveProc.running = true
   }
 
   // ---------- bar button ----------
@@ -312,7 +321,7 @@ Panel {
           text: root.isRecording ? "Stop " + root.elapsed() : "Record"
           bordered: true
           active: root.isRecording
-          enabled: !root.busy
+          enabled: root.isRecording || (!root.busy && !configStore.busy && !configStore.error)
           onClicked: {
             root.close()
             root.run([root.isRecording ? "stop" : "start"])
@@ -322,10 +331,10 @@ Panel {
 
       Text {
         width: column.inner
-        visible: !root.connected
+        visible: !!configStore.error || !root.connected
         wrapMode: Text.WordWrap
-        text: "Not connected to a server yet. Recordings still save locally. Add your server and token below to share links."
-        color: Color.muted
+        text: configStore.error || "Not connected to a server yet. Recordings still save locally. Add your server and token below to share links."
+        color: configStore.error ? Color.urgent : Color.muted
         font.family: Style.font.family
         font.pixelSize: Style.font.caption
       }
@@ -345,6 +354,7 @@ Panel {
         model: root.recent
 
         Rectangle {
+          id: clipRow
           required property var modelData
           width: column.inner
           height: Style.spacing.controlHeight
@@ -356,7 +366,7 @@ Panel {
             anchors.fill: parent
             hoverEnabled: true
             cursorShape: Qt.PointingHandCursor
-            onClicked: Quickshell.execDetached(["wl-copy", modelData.url])
+            onClicked: clipProc.send("copy", clipRow.modelData.url)
           }
 
           Text {
@@ -364,10 +374,10 @@ Panel {
             anchors.leftMargin: Style.spacing.sm
             anchors.verticalCenter: parent.verticalCenter
             text: {
-              var ts = String(modelData.ts || "")
-              var d = Number(modelData.duration || 0)
+              var ts = String(clipRow.modelData.ts || "")
+              var d = Number(clipRow.modelData.duration || 0)
               var len = Math.floor(d / 60) + ":" + (Math.round(d % 60) < 10 ? "0" : "") + Math.round(d % 60)
-              return (ts.length >= 16 ? ts.slice(5, 16).replace("T", " ") : ts) + "   " + len + "   " + modelData.id
+              return (ts.length >= 16 ? ts.slice(5, 16).replace("T", " ") : ts) + "   " + len + "   " + clipRow.modelData.id
             }
             color: Color.foreground
             font.family: Style.font.family
@@ -377,8 +387,8 @@ Panel {
           Row {
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
-            PanelActionButton { iconText: "󰏌"; tooltipText: "Open"; onClicked: Quickshell.execDetached(["xdg-open", modelData.url]) }
-            PanelActionButton { iconText: "󰆴"; tooltipText: "Take down"; onClicked: root.run(["unshare", modelData.id]) }
+            PanelActionButton { iconText: "󰏌"; tooltipText: "Open"; onClicked: Qt.openUrlExternally(clipRow.modelData.url) }
+            PanelActionButton { iconText: "󰆴"; tooltipText: "Take down"; onClicked: clipProc.send("unshare", clipRow.modelData.id) }
           }
         }
       }
@@ -461,7 +471,7 @@ Panel {
         Button {
           text: root.testing ? "Testing…" : "Test connection"
           bordered: true
-          enabled: !root.testing
+          enabled: !root.testing && !configStore.busy
           onClicked: { root.testing = true; root.testResult = ""; testProc.running = true }
         }
         Text {

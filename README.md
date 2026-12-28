@@ -114,7 +114,7 @@ server printed into **Server**, and press **Test connection**. Or from a termina
 ```bash
 omaclip config set server https://clips.example.com
 omaclip config set uploadUrl https://clips.example.com/api/upload   # or your Tailscale address
-omaclip config set token <token>
+omaclip config set token   # paste at the hidden prompt, or pipe the value on stdin
 omaclip test
 ```
 
@@ -131,11 +131,27 @@ omaclip test
 | Click a recent link | Copies it |
 | Trash icon on a recent link | Takes the clip down from your server |
 
-Recordings always land in `~/Videos` first; sharing uploads a copy.
+Recordings land in `~/Videos` by default. The stop menu shows the filename.
+Press **Esc** to decide later. Sharing uploads a copy. A failed stop never selects
+an earlier recording. If Omarchy still reports a running recording, retry Stop.
+
+Run `omaclip pending` to see the recording IDs and paths you left undecided.
+Use `omaclip share --pending <id>`, `omaclip keep --pending <id>` or
+`omaclip delete --pending <id>` and confirm the filename. The same commands
+without an ID apply only to the current selection. If you change a recording on
+disk, omaclip refuses to act on the replacement.
+
+Omaclip requires Omarchy's recorder with `--status`, per-session PID and
+filename files, and `omarchy-menu-select`. After updating, run `omaclip install`
+to refresh the start and stop conditions in the Omarchy menu. Older plain-path
+selections are ignored. The original video files stay in place.
 
 <img src="assets/panel.png" alt="The omaclip panel: recent links, recording settings and server settings" width="340" align="right">
 
-Settings (panel or `omaclip config set <key> <value>`):
+The panel displays saved settings. A recording uses the settings read before
+countdown for the entire start. Edits during countdown apply to the next recording.
+
+Settings (panel or `omaclip config set <key> <value>`, with the token entered on stdin):
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -186,6 +202,12 @@ Links are long random IDs and the site root lists nothing, so a clip is only fou
 you send the link to. Clip pages ask search engines not to index them. Anyone who has a link
 can watch it, so take a clip down when it's no longer needed.
 
+Omaclip makes its own config and state directories private on use. The local
+link history keeps the latest 100 entries on upload. Removing an entry from
+history leaves the shared video on the server. Save its ID to use
+`omaclip unshare <id>` later. Treat `omaclip config get` and `omaclip recent`
+output as private.
+
 ## Uninstall
 
 ```bash
@@ -221,6 +243,10 @@ Transcripts, captions and smart titles from open models on your VPS are next; se
 The bar widget is `Panel.qml`; the command is `bin/omaclip`; the server is
 `server/omaclip-server.py`. The widget is a `keepLoaded` plugin, so after editing it run
 `omarchy restart shell` to see changes.
+
+Run `python3 -m unittest discover -s tests -v` with Bash, jq, flock, Python 3
+and Quickshell installed. Tests use a temporary home, fake desktop and network
+commands, and an offscreen Quickshell instance with a private runtime directory.
 
 ## License
 

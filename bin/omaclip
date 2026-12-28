@@ -2,18 +2,20 @@
 # omaclip: Loom-style screen recording for Omarchy, shared from your own server.
 #
 #   omaclip                  start recording, or stop it and ask what to do with the video
-#   omaclip share|keep|delete   what to do with the last recording
+#   omaclip share|keep|delete   confirm an action for the current recording
+#   omaclip pending          list pending recordings for share|keep|delete --pending <id>
 #   omaclip unshare <id>     take a shared clip down
 #   omaclip recent [n]       recently shared clips, as JSON
 #   omaclip countdown        just the 3-2-1 mic check
 #   omaclip camera [on|off]  preview the camera bubble where it will record
-#   omaclip config [get [key] | set <key> <value> | path]
+#   omaclip config [get [key] | set <key> [value] | path]
 #   omaclip test             check the server and token
 #   omaclip install|uninstall   add/remove the menu entries and keybinding
 #
 # Settings live in ~/.config/omaclip/config.json (the bar panel edits the same file).
 
 set -uo pipefail
+umask 077
 
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/omaclip"
 CONFIG="$CONFIG_DIR/config.json"
@@ -21,7 +23,21 @@ STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/omaclip"
 STATUS="$STATE_DIR/status.json"
 LAST="$STATE_DIR/last"
 CLIPS="$STATE_DIR/clips.jsonl"
-mkdir -p "$CONFIG_DIR" "$STATE_DIR"
+PENDING="$STATE_DIR/pending"
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/omarchy}"
+REC_PID="$RUNTIME_DIR/omarchy-screenrecord-pid"
+REC_FILE="$RUNTIME_DIR/omarchy-screenrecord-filename"
+# Avoid chmod on unchanged files: the panel watches these paths for changes.
+private_mode() {
+  [[ ! -L $2 ]] && { [[ $(stat -c %a -- "$2") == "$1" ]] || chmod "$1" -- "$2"; }
+}
+for path in "$CONFIG_DIR" "$STATE_DIR" "$PENDING"; do
+  mkdir -p -- "$path" && private_mode 700 "$path" || exit 1
+done
+for path in "$CONFIG" "$STATUS" "$LAST" "$CLIPS" "$STATE_DIR/terminal-opacity"; do
+  [[ ! -L $path ]] || exit 1
+  if [[ -f $path ]]; then private_mode 600 "$path" || [[ ! -e $path ]] || exit 1; fi
+done
 
 DEFAULTS='{
   "server": "",
@@ -37,51 +53,112 @@ DEFAULTS='{
   "countdown": true
 }'
 
-# ---------- config ----------
+# ---------- private files and settings ----------
+
+# Run the producer before replacing the old file, including on a short write.
+atomic_write() (
+  local dest=$1 tmp
+  shift
+  tmp=$(mktemp "$dest.tmp.XXXXXXXX") || exit 1
+  trap 'rm -f -- "$tmp"' EXIT
+  "$@" >"$tmp" && mv -fT -- "$tmp" "$dest"
+)
 
 config_json() {
-  if [[ -s $CONFIG ]]; then jq -s '.[0] * .[1]' <(echo "$DEFAULTS") "$CONFIG"; else echo "$DEFAULTS"; fi
+  if [[ ! -e $CONFIG ]]; then printf '%s\n' "$DEFAULTS"; return; fi
+  jq -ces --argjson defaults "$DEFAULTS" '
+    select(length == 1 and (.[0] | type == "object")) | $defaults * .[0] |
+    select(all((.camera, .cameraMirror, .mic, .systemAudio, .countdown); type == "boolean")) |
+    select(all((.token, .server, .uploadUrl, .cameraDevice); type == "string" and (test("[[:cntrl:]]") | not))) |
+    select(.cameraSize | IN("small", "medium", "large")) |
+    select(.cameraCorner | IN("top-left", "top-right", "bottom-left", "bottom-right"))
+  ' "$CONFIG" 2>/dev/null
 }
-cfg() { config_json | jq -r --arg k "$1" '.[$k] | if . == null then "" else tostring end'; }
+
+load_settings() {
+  settings=$({ flock -s 8 && config_json; } 8>"$CONFIG_DIR/config.lock") && return
+  notify -u critical "Could not read omaclip settings" "Check config.json"
+  return 1
+}
+
+cfg() { jq -r --arg k "$1" '.[$k]' <<<"$settings"; }
 
 upload_url() {
-  local url
-  url=$(cfg uploadUrl)
-  [[ -z $url && -n $(cfg server) ]] && url="$(cfg server | sed 's:/*$::')/api/upload"
-  echo "$url"
+  jq -r 'if .uploadUrl != "" then .uploadUrl elif .server != "" then
+    (.server | sub("/+$"; "")) + "/api/upload" else "" end' <<<"$settings"
 }
 
 config_set() {
-  local key=$1 value=${2-} json
+  local key=${1-} value=${2-} current
+  if [[ $value == --stdin || ( $key == token && $# == 1 ) ]]; then
+    IFS= read -rs -p "Value for $key: " value || [[ -n $value ]] || return 1
+    if [[ -t 0 ]]; then echo >&2; fi
+  elif [[ $key == token ]]; then
+    echo "Use omaclip config set token and enter the token on stdin." >&2
+    return 1
+  fi
+  [[ $value != *[[:cntrl:]]* ]] || return 1
   case $key in
   camera | cameraMirror | mic | systemAudio | countdown)
-    [[ $value == true || $value == false ]] || { echo "$key must be true or false" >&2; return 1; }
-    json=$value ;;
-  cameraSize)
-    [[ $value =~ ^(small|medium|large)$ ]] || { echo "cameraSize must be small, medium or large" >&2; return 1; }
-    json=$(jq -n --arg v "$value" '$v') ;;
-  cameraCorner)
-    [[ $value =~ ^(top|bottom)-(left|right)$ ]] || { echo "cameraCorner must be top-left, top-right, bottom-left or bottom-right" >&2; return 1; }
-    json=$(jq -n --arg v "$value" '$v') ;;
-  server | uploadUrl | token | cameraDevice)
-    json=$(jq -n --arg v "$value" '$v') ;;
-  *)
-    echo "unknown setting: $key" >&2; return 1 ;;
+    [[ $value == true || $value == false ]] || return 1 ;;
+  cameraSize) [[ $value =~ ^(small|medium|large)$ ]] || return 1 ;;
+  cameraCorner) [[ $value =~ ^(top|bottom)-(left|right)$ ]] || return 1 ;;
+  server | uploadUrl | token | cameraDevice) ;;
+  *) echo "Unknown setting" >&2; return 1 ;;
   esac
-  local current='{}'
-  [[ -s $CONFIG ]] && current=$(cat "$CONFIG")
-  jq --arg k "$key" --argjson v "$json" '.[$k] = $v' <<<"$current" >"$CONFIG.tmp" && mv "$CONFIG.tmp" "$CONFIG"
-  chmod 600 "$CONFIG"
+
+  # Lock a stable inode, since renaming config.json replaces its inode.
+  exec 8>"$CONFIG_DIR/config.lock" || return 1
+  flock 8 || return 1
+  current=$(config_json) || return 1
+  # shellcheck disable=SC2016 # jq variables
+  atomic_write "$CONFIG" jq --arg k "$key" --rawfile v <(printf '%s' "$value") \
+    '.[$k] = (if (.[$k] | type) == "boolean" then ($v | fromjson) else $v end)' <<<"$current"
 }
 
 # ---------- status (the bar widget watches this file) ----------
 
 set_status() {
-  jq -n --arg s "$1" --argjson t "$(date +%s)" '{status: $s, since: $t}' >"$STATUS.tmp" && mv "$STATUS.tmp" "$STATUS"
+  local id=""
+  if [[ $1 == recording ]]; then id=$(</proc/sys/kernel/random/uuid) || return 1; fi
+  # shellcheck disable=SC2016 # jq variables
+  atomic_write "$STATUS" jq -n --arg s "$1" --arg id "$id" --arg pid "${2-}" --arg file "${3-}" \
+    '{status: $s, since: (now | floor)} + (if $pid != "" then {id: $id, pid: $pid, file: $file} else {} end)'
 }
 
 notify() { omarchy-notification-send --app-name omaclip "$@"; }
-recording() { pgrep -f "^gpu-screen-recorder" >/dev/null; }
+
+# Omarchy's --status verifies the saved pid against either supported backend.
+# Never dispatch a toggle to a recorder that another program started.
+recorder_status() {
+  local result=0
+  omarchy-capture-screenrecording --status >/dev/null || result=$?
+  # An idle response with live session metadata is ambiguous. Never treat it
+  # as permission to send the helper another toggle.
+  if [[ $result == 1 && ( -e $REC_PID || -e $REC_FILE ) ]]; then return 2; fi
+  return "$result"
+}
+
+recorder_idle() {
+  local result=0
+  recorder_status || result=$?
+  [[ $result == 1 ]]
+}
+
+owned_recording() {
+  [[ -s $REC_PID && -s $REC_FILE && -s $STATUS ]] &&
+    jq -e --arg pid "$(<"$REC_PID")" --arg file "$(<"$REC_FILE")" \
+      '.status == "recording" and .pid == $pid and .file == $file' "$STATUS" >/dev/null
+}
+
+# A short-lived CLI owns the lock. Long-lived recorder and camera children
+# must not inherit it, nor should a menu waiting for keyboard input.
+locked() {
+  {
+    flock -n 9 || { notify -u critical "Another omaclip action is in progress"; return 1; }
+    "$@" 9>&-
+  } 9>"$STATE_DIR/actions.lock"
+}
 
 # ---------- recording ----------
 
@@ -164,67 +241,195 @@ start_camera() {
 }
 
 start_recording() {
-  [[ $(cfg countdown) == true ]] && { set_status countdown; countdown; }
+  local pid file args=(--fullscreen)
+  load_settings || return 1
+  if [[ $(cfg countdown) == true ]]; then
+    set_status countdown || return 1
+    countdown
+  fi
   [[ $(cfg camera) == true ]] && start_camera
-  local args=(--fullscreen)
   [[ $(cfg mic) == true ]] && args+=(--with-microphone-audio)
   [[ $(cfg systemAudio) == true ]] && args+=(--with-desktop-audio)
-  if omarchy-capture-screenrecording "${args[@]}" && recording; then
-    set_status recording
-  else
-    pkill -f "WebcamOverlay" 2>/dev/null
-    set_status idle
+  if recorder_idle && omarchy-capture-screenrecording "${args[@]}" &&
+     [[ -s $REC_PID && -s $REC_FILE ]]; then
+    pid=$(<"$REC_PID")
+    file=$(<"$REC_FILE")
+    if [[ $pid =~ ^[0-9]+$ && $file == /* && -f $file && ! -L $file ]] &&
+       set_status recording "$pid" "$file"; then
+      recorder_status && return 0
+      notify -u critical "Check the Omarchy recording indicator" "Could not verify recording status"
+      return 1
+    fi
   fi
+  pkill -f "WebcamOverlay" 2>/dev/null
+  set_status idle
+  notify -u critical "Could not verify recording" "Check the Omarchy recording indicator"
+  return 1
+}
+
+fingerprint() {
+  [[ -f $1 && -s $1 && ! -L $1 ]] && stat -c '%d:%i:%s:%z' -- "$1"
 }
 
 stop_recording() {
-  local file
-  file=$(omarchy-capture-screenrecording --stop-recording | tail -1)
+  local id file result stamp output reported
+  owned_recording || { notify -u critical "This recording was not started by omaclip"; return 1; }
+  id=$(jq -er .id "$STATUS") || return 1
+  file=$(jq -er .file "$STATUS") || return 1
+  # The helper spawns a background preview cleanup. A pipe would wait for it too.
+  output=$(mktemp "$STATE_DIR/stop.XXXXXXXX") || return 1
+  omarchy-capture-screenrecording --stop-recording >"$output"
+  result=$?
+  reported=$(<"$output")
+  rm -f -- "$output"
+  if ! recorder_idle; then
+    notify -u critical "Could not verify stop" "Check the Omarchy recording indicator"
+    return 1
+  fi
   pkill -f "WebcamOverlay" 2>/dev/null
-  set_status idle
-  if [[ -f $file ]]; then
-    echo "$file" >"$LAST"
-    omarchy menu summon trigger.capture.omaclip >/dev/null 2>&1
+  set_status idle || return 1
+  if [[ $result != 0 || $reported != "$file" ]] || ! stamp=$(fingerprint "$file"); then
+    notify -u critical "No verified recording to share" "Check the local video"
+    return 1
+  fi
+  # shellcheck disable=SC2016 # jq variables
+  atomic_write "$PENDING/$id" jq -n --arg id "$id" --arg file "$file" --arg stamp "$stamp" \
+    '{id: $id, file: $file, stamp: $stamp}' &&
+    atomic_write "$LAST" printf '%s\n' "$id" || return 1
+  stopped_id=$id
+}
+
+capture() {
+  # Even a failed attempt must retire the old selection. Its pending entry stays.
+  rm -f -- "$LAST" || return 1
+  if recorder_status; then
+    [[ $1 != start ]] && stop_recording
+  elif [[ $? == 1 && $1 != stop ]]; then
+    start_recording
+  else
+    notify -u critical "Could not verify recording status"
+    return 1
   fi
 }
 
 # ---------- after recording ----------
 
-last_file() { [[ -f $LAST ]] && cat "$LAST"; }
+current_id() { [[ -s $LAST ]] && cat "$LAST"; }
 
-share() {
-  local file=${1:-$(last_file)} url token resp link
-  [[ -f $file ]] || { notify -u critical "No recording to share"; return 1; }
-  url=$(upload_url)
-  token=$(cfg token)
-  [[ -n $url && -n $token ]] || { notify -u critical "omaclip isn't connected to a server" "Set it up in the omaclip bar panel"; return 1; }
+pending() {
+  local entry
+  for entry in "$PENDING"/*; do
+    [[ -f $entry ]] && jq -r '[.id, .file] | @tsv' "$entry"
+  done
+  return 0
+}
 
-  set_status uploading
-  notify -t 4000 "Uploading recording…" "$(du -h "$file" | cut -f1)"
-  resp=$(curl -sS --fail-with-body -H "Authorization: Bearer $token" -T "$file" "$url" 2>&1)
-  set_status idle
-  link=$(jq -r '.url // empty' <<<"$resp" 2>/dev/null)
-  if [[ -z $link ]]; then
-    notify -u critical "Upload failed" "$(jq -r '.error // empty' <<<"$resp" 2>/dev/null || echo "$resp")"
+choose() {
+  local id=$1 action=$2 scope=${3-current} file choice
+  local options=("Share link" "Keep local only" "Delete recording")
+  [[ $id =~ ^[a-f0-9-]{36}$ && -s $PENDING/$id ]] || return 1
+  file=$(jq -er .file "$PENDING/$id") || return 1
+  case $action in
+    share) options=("Cancel" "Share link") ;;
+    keep) options=("Cancel" "Keep local only") ;;
+    delete) options=("Cancel" "Delete recording") ;;
+  esac
+  choice=$(omarchy-menu-select "${file##*/}" "${options[@]}") || return 0
+  [[ $choice != Cancel ]] || return 0
+  [[ $action == menu || $choice == "${options[1]}" ]] || return 1
+  locked apply_choice "$id" "$scope" "$choice"
+}
+
+apply_choice() (
+  local id=$1 scope=$2 choice=$3 file stamp link
+  if ! recorder_idle; then
+    notify -u critical "Finish recording before managing clips"
     return 1
   fi
-  wl-copy "$link"
-  jq -c --arg file "$file" --arg ts "$(date -Iseconds)" '{ts: $ts, id, url, thumbnail, duration, file: $file}' <<<"$resp" >>"$CLIPS"
-  [[ $file == "$(last_file)" ]] && rm -f "$LAST"
-  notify -t 10000 "Link copied" "$link" --exec xdg-open "$link"
+  if [[ $scope == current && $id != "$(current_id)" ]]; then
+    notify -u critical "That recording is no longer selected"
+    return 1
+  fi
+  file=$(jq -er .file "$PENDING/$id") && stamp=$(jq -er .stamp "$PENDING/$id") || return 1
+  if [[ $stamp != "$(fingerprint "$file")" ]]; then
+    notify -u critical "The recording changed or is missing"
+    return 1
+  fi
+  case $choice in
+    "Share link") share "$file" || return 1 ;;
+    "Keep local only") notify -t 6000 "Recording kept" "$file" --exec xdg-open "$(dirname "$file")" ;;
+    "Delete recording") rm -- "$file" || return 1; notify -t 3000 "Recording deleted" ;;
+    *) return 1 ;;
+  esac
+  if [[ $id == "$(current_id)" ]]; then rm -f -- "$LAST" || return 1; fi
+  rm -f -- "$PENDING/$id" || return 1
+  if [[ $choice == "Share link" ]]; then copy_link "$link"; fi
+)
+
+# No token or response body in process arguments or desktop notifications.
+request() {
+  local url=$1 token
+  shift
+  token=$(cfg token) || return 1
+  [[ -n $token && $url =~ ^https?:// && $url != *'"'* && $url != *\\* ]] || return 1
+  curl -q -gfs --header @- --config /dev/fd/3 "$@" \
+    3<<<"url = \"$url\"" <<<"Authorization: Bearer $token"
+}
+
+# A remote take-down must never hold the recording lock and block Stop.
+update_history() {
+  { flock 7 && atomic_write "$CLIPS" "$@"; } 7>"$STATE_DIR/history.lock"
+}
+
+append_clip() {
+  if [[ -s $CLIPS ]]; then tail -n 99 "$CLIPS" || return 1; fi
+  jq -c --arg file "$1" --arg ts "$(date -Iseconds)" \
+    '{ts: $ts, id, url, thumbnail, duration, file: $file}'
+}
+
+share() {
+  local file=$1 url resp
+  load_settings || return 1
+  url=$(upload_url)
+  [[ -n $url && -n $(cfg token) ]] || { notify -u critical "omaclip isn't connected to a server" "Set it up in the omaclip bar panel"; return 1; }
+
+  set_status uploading || return 1
+  trap 'set_status idle' EXIT
+  notify -t 4000 "Uploading recording…" "$(du -h "$file" | cut -f1)"
+  if ! resp=$(request "$url" --max-time 600 -T "$file") ||
+     ! link=$(jq -esr 'select(length == 1) | .[0].url | strings | select(test("^https?://[^[:space:]]+$"))' <<<"$resp" 2>/dev/null); then
+    notify -u critical "Upload failed" "The recording is still available locally"
+    return 1
+  fi
+  if ! update_history append_clip "$file" <<<"$resp"; then
+    notify -u critical "Clip published, but link history could not be saved"
+  fi
+}
+
+copy_link() {
+  if printf '%s' "$1" | wl-copy; then
+    notify -t 5000 "Link copied"
+  else
+    notify -u critical "Clip published, but copy failed" "Copy the link from Recent Links"
+    return 1
+  fi
 }
 
 unshare() {
-  local id=$1 base token resp
+  local id=$1 base resp
+  load_settings || return 1
   base=$(upload_url)
   base=${base%/upload}
-  token=$(cfg token)
-  resp=$(curl -sS -X DELETE -H "Authorization: Bearer $token" "$base/clips/$id" 2>&1)
-  if jq -e '.deleted' <<<"$resp" >/dev/null 2>&1; then
-    jq -c --arg id "$id" 'select(.id != $id)' "$CLIPS" >"$CLIPS.tmp" 2>/dev/null && mv "$CLIPS.tmp" "$CLIPS"
+  [[ -n $base && $id =~ ^[a-zA-Z0-9_-]+$ ]] || return 1
+  if resp=$(request "$base/clips/$id" --max-time 30 -X DELETE) &&
+     [[ $(jq -er .deleted <<<"$resp" 2>/dev/null) == "$id" ]]; then
+    if [[ -s $CLIPS ]]; then
+      # shellcheck disable=SC2016 # jq variables
+      update_history jq -c --rawfile id <(printf '%s' "$id") 'select(.id != $id)' "$CLIPS" || return 1
+    fi
     notify -t 3000 "Clip taken down"
   else
-    notify -u critical "Couldn't take the clip down" "$resp"
+    notify -u critical "Couldn't take the clip down"
     return 1
   fi
 }
@@ -248,15 +453,15 @@ recent() {
 }
 
 test_server() {
-  local base token resp
+  local base resp
+  load_settings || return 1
   base=$(upload_url)
   base=${base%/upload}
-  token=$(cfg token)
-  [[ -n $base && -n $token ]] || { echo "Set server (or uploadUrl) and token first." >&2; return 1; }
-  if resp=$(curl -sS --max-time 10 -H "Authorization: Bearer $token" "$base/ping" 2>&1) && jq -e .ok <<<"$resp" >/dev/null 2>&1; then
-    echo "Connected: clips publish to $(jq -r .url <<<"$resp")"
+  [[ -n $base && -n $(cfg token) ]] || { echo "Set server (or uploadUrl) and token first." >&2; return 1; }
+  if resp=$(request "$base/ping" --max-time 10) && jq -e .ok <<<"$resp" >/dev/null 2>&1; then
+    echo "Connected"
   else
-    echo "Can't reach the server: ${resp:-no response}" >&2
+    echo "Can't reach the server" >&2
     return 1
   fi
 }
@@ -285,8 +490,8 @@ install_omaclip() {
   "trigger.capture.omaclip.share": {"icon":"󰌷","label":"Share link","description":"Upload the last recording and copy a link; keeps the local file","action":"omaclip share","when":"test -f $LAST"},
   "trigger.capture.omaclip.keep": {"icon":"󰆓","label":"Keep local only","action":"omaclip keep","when":"test -f $LAST"},
   "trigger.capture.omaclip.delete": {"icon":"󰆴","label":"Delete recording","action":"omaclip delete","when":"test -f $LAST"},
-  "trigger.capture.omaclip.start": {"icon":"󰑋","label":"Start recording","action":"omaclip start","when":"! pgrep -f '^gpu-screen-recorder'"},
-  "trigger.capture.omaclip.stop": {"icon":"󰓛","label":"Stop recording","action":"omaclip stop","when":"pgrep -f '^gpu-screen-recorder'"},
+  "trigger.capture.omaclip.start": {"icon":"󰑋","label":"Start recording","action":"omaclip start","when":"! omarchy-capture-screenrecording --status"},
+  "trigger.capture.omaclip.stop": {"icon":"󰓛","label":"Stop recording","action":"omaclip stop","when":"omaclip recording"},
   "trigger.capture.omaclip.camera": {"icon":"󰄀","label":"Preview camera","description":"Show or hide the camera bubble where it will record","action":"omaclip camera"},
   "trigger.capture.omaclip.settings": {"icon":"󰒓","label":"Settings and links","description":"Recent share links and preferences","action":"omarchy-shell heymitch.omaclip open"},
   $MARK_END
@@ -323,44 +528,55 @@ uninstall_omaclip() {
 # ---------- main ----------
 
 case "${1:-toggle}" in
-toggle) if recording; then stop_recording; else start_recording; fi ;;
-start) recording || start_recording ;;
-stop) recording && stop_recording ;;
-countdown) countdown ;;
+toggle | start | stop)
+  stopped_id=""
+  locked capture "${1:-toggle}" || exit 1
+  if [[ -n $stopped_id ]]; then choose "$stopped_id" menu; fi
+  ;;
+recording) recorder_status && owned_recording ;;
+countdown) load_settings && countdown ;;
 camera)
   case "${2:-toggle}" in
-  on) start_camera ;;
+  on) load_settings && start_camera ;;
   off) pkill -f "WebcamOverlay" ;;
-  *) if pgrep -f "WebcamOverlay" >/dev/null; then pkill -f "WebcamOverlay"; else start_camera; fi ;;
+  *) if pgrep -f "WebcamOverlay" >/dev/null; then pkill -f "WebcamOverlay"; else load_settings && start_camera; fi ;;
   esac
   ;;
-share) share "${2:-}" ;;
-keep)
-  file=$(last_file)
-  rm -f "$LAST"
-  notify -t 6000 "Recording kept" "$file" --exec xdg-open "$(dirname "$file")"
+pending) pending ;;
+share | keep | delete)
+  if [[ $# == 1 ]]; then
+    choose "$(current_id)" "$1"
+  elif [[ $# == 3 && $2 == --pending ]]; then
+    choose "$3" "$1" pending
+  else
+    echo "usage: omaclip $1 [--pending <id>]" >&2
+    exit 1
+  fi
   ;;
-delete)
-  file=$(last_file)
-  [[ -f $file ]] && rm -f "$file"
-  rm -f "$LAST"
-  notify -t 3000 "Recording deleted"
+copy | unshare)
+  value=${2:-}
+  if [[ $value == --stdin ]]; then IFS= read -r value || exit 1; fi
+  [[ -n $value ]] || exit 1
+  if [[ $1 == copy ]]; then
+    [[ $2 == --stdin ]] && copy_link "$value"
+  else
+    unshare "$value"
+  fi
   ;;
-unshare) [[ -n ${2:-} ]] || { echo "usage: omaclip unshare <id>" >&2; exit 1; }; unshare "$2" ;;
 recent) recent "${2:-10}" ;;
 terminal-opacity) terminal_opacity ;;
 status) [[ -s $STATUS ]] && cat "$STATUS" || echo '{"status":"idle"}' ;;
 config)
   case "${2:-get}" in
-  get) if [[ -n ${3:-} ]]; then cfg "$3"; else config_json; fi ;;
-  set) config_set "${3:?key}" "${4-}" ;;
+  get) if [[ -n ${3:-} ]]; then load_settings && cfg "$3"; else config_json; fi ;;
+  set) config_set "${@:3}" ;;
   path) echo "$CONFIG" ;;
-  *) echo "usage: omaclip config [get [key] | set <key> <value> | path]" >&2; exit 1 ;;
+  *) echo "usage: omaclip config [get [key] | set <key> [value] | path]" >&2; exit 1 ;;
   esac
   ;;
 test) test_server ;;
 install) install_omaclip "${2:-}" ;;
 uninstall) uninstall_omaclip ;;
--h | --help | help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//' ;;
+-h | --help | help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//' ;;
 *) echo "unknown command: $1 (try omaclip help)" >&2; exit 1 ;;
 esac
